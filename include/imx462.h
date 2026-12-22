@@ -23,6 +23,11 @@ esp_cam_sensor_device_t *imx462_detect(esp_cam_sensor_config_t *config);
 /* 1920x1080 (16:9, full sensor) instead of the default 1280x960 (4:3) crop. */
 void imx462_set_full_res(bool on);
 
+/* 1280x720 at 60 fps (the sensor's own centre 720p window), exposure up to
+ * 16.6 ms. Night levels do not change its frame rate. The last call among this
+ * and imx462_set_full_res() wins. */
+void imx462_set_720p60(bool on);
+
 /* Frame length, and so the longest exposure the AGC may use:
  *   0  15 fps,   67 ms
  *   1  7.5 fps,  133 ms

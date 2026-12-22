@@ -1,5 +1,28 @@
 menu "IMX462 camera sensor"
 
+    choice CAMERA_IMX462_SENSOR
+        prompt "Sensor on the module"
+        default CAMERA_IMX462_SENSOR_IMX462
+        help
+            The three sensors share address and registers and cannot be told
+            apart over I2C. Only the analogue init differs.
+        config CAMERA_IMX462_SENSOR_IMX462
+            bool "IMX462"
+        config CAMERA_IMX462_SENSOR_IMX290
+            bool "IMX290"
+        config CAMERA_IMX462_SENSOR_IMX327
+            bool "IMX327"
+    endchoice
+
+    choice CAMERA_IMX462_INCK
+        prompt "Crystal on the module"
+        default CAMERA_IMX462_INCK_74M25
+        config CAMERA_IMX462_INCK_74M25
+            bool "74.25 MHz"
+        config CAMERA_IMX462_INCK_37M125
+            bool "37.125 MHz"
+    endchoice
+
     config CAMERA_IMX462_BAYER_PATTERN
         int "Bayer pattern of the cropped window (0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR)"
         range 0 3

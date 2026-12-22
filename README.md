@@ -10,9 +10,9 @@ The IMX462 is a low-light sensor with strong near-infrared response. It has no i
 
 | | |
 |---|---|
-| Formats | 1280x960 (4:3 centre crop), 1920x1080 (16:9 full sensor) |
-| Output | RAW10, 2 lanes, 445.5 Mbps per lane |
-| Frame rate | 15 fps default, down to 1.9 fps in night levels |
+| Formats | 1280x960 (4:3 centre crop), 1920x1080 (16:9 full sensor), 1280x720 (centre crop, 60 fps) |
+| Output | RAW10, 2 lanes, 445.5 Mbps per lane (594 Mbps at 60 fps) |
+| Frame rate | 15 fps default, down to 1.9 fps in night levels, 60 fps in 1280x720 |
 | Exposure | Up to 67 ms by default, up to 533 ms at night level 3 |
 | Gain | 0 to 69 dB in 0.3 dB steps, capped in Kconfig |
 | Exposure profiles | 4 metering modes x 5 EV steps |
@@ -23,7 +23,7 @@ The IMX462 is a low-light sensor with strong near-infrared response. It has no i
 ## Hardware
 
 - ESP32-P4 board with a MIPI-CSI connector
-- IMX462 module with its own 74.25 MHz crystal (Raspberry Pi style 15-pin modules). No XCLK is needed from the P4.
+- IMX462 module with its own 74.25 MHz crystal (Raspberry Pi style 15-pin modules). IMX290 and IMX327 modules, and 37.125 MHz crystals, can be selected in Kconfig (not yet tested on hardware). No XCLK is needed from the P4.
 - SCCB (I2C) address `0x1A`
 
 Tested on a Waveshare ESP32-P4-WIFI6. That board has a 22-pin 0.5 mm CSI connector, so a 22-pin to 15-pin camera cable is needed. A display cable of the same size will not work.
@@ -69,6 +69,7 @@ Set any options before `esp_video_init()`. They are read when the sensor starts,
 #include "imx462.h"
 
 imx462_set_full_res(false);       // 1280x960, or true for 1920x1080
+// imx462_set_720p60(true);       // instead: 1280x720 at 60 fps
 imx462_set_night_level(0);        // 0..3
 imx462_set_profile(1, 2);         // CENTRE metering, 0 EV
 
@@ -107,6 +108,8 @@ Do not narrow the upper bound. Setting the window to `0x2b..0x2b` stops all fram
 
 | Option | Default | |
 |---|---|---|
+| `CAMERA_IMX462_SENSOR` | IMX462 | IMX462, IMX290 or IMX327 analogue init |
+| `CAMERA_IMX462_INCK` | 74.25 MHz | Module crystal. A wrong choice gives half or double the frame rate, or no picture |
 | `CAMERA_IMX462_BAYER_PATTERN` | 0 (RGGB) | Change if red and blue come out swapped (3) or there is a green or magenta cast (1 or 2) |
 | `CAMERA_IMX462_MAX_GAIN_STEP` | 140 (42 dB) | Gain ceiling at night level 0 |
 | `CAMERA_IMX462_NIGHT_MAX_GAIN_STEP` | 170 (51 dB) | Gain ceiling at night levels 1 to 3 |
