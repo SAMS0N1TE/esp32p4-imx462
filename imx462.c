@@ -80,7 +80,7 @@ static const uint8_t  s_level_fps[]  = { 15, 7, 3, 1 };
 static uint32_t s_vmax = IMX462_VMAX_DAY;
 static bool     s_night;
 /* The IPA profile name reported to esp_video (see cfg/gen_profiles.py). */
-static char     s_name[24] = IMX462_SENSOR_NAME;
+static char     s_name[32] = IMX462_SENSOR_NAME;
 #define IMX462_VMAX         s_vmax
 #define IMX462_PCLK         148500000
 #define IMX462_TLINE_NS     29630
