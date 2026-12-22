@@ -6,15 +6,20 @@
  * register compatible) and the Linux imx290 driver, which carries the
  * IMX462-specific init table.
  *
- * Two formats, both window crops centred in the effective pixel array:
+ * Two formats are window crops centred in the effective pixel array:
  * 1280x960 (4:3) and 1920x1080 (16:9, full sensor). They share the line time,
  * lane rate and MIPI timing; only the window differs.
+ *
+ * The third, 1280x720, is the sensor's own 720p window mode at 60 fps, with a
+ * shorter line and a faster link. The rest of this comment is about the first
+ * two.
  *
  * The line time is the 30 fps one. The frame is stretched with VMAX to 15 fps
  * by default, and further in the night levels, which raises the longest
  * exposure the AGC can choose.
  *
- * The module carries its own 74.25 MHz crystal, so no XCLK is needed.
+ * The module carries its own 74.25 or 37.125 MHz crystal (Kconfig), so no XCLK
+ * is needed.
  *
  * The sensor has no internal AEC. Exposure and gain are driven by the P4 ISP's
  * IPA AGC through EXPOSURE_VAL and GAIN, tuned by cfg/imx462.json.
@@ -64,6 +69,7 @@ static const char *TAG = "imx462";
 #define REG_X_OUT_SIZE_L    0x3472
 
 #define WINMODE_CROP        0x40
+#define WINMODE_720P        0x10
 
 /* 30 fps window cropping, 2 lanes (datasheet "List of Setting Register for
  * CSI-2 serial output"): FRSEL = 2, HMAX = 4400, 1H = 29.6 us.
@@ -81,9 +87,15 @@ static uint32_t s_vmax = IMX462_VMAX_DAY;
 static bool     s_night;
 /* The IPA profile name reported to esp_video (see cfg/gen_profiles.py). */
 static char     s_name[32] = IMX462_SENSOR_NAME;
-#define IMX462_VMAX         s_vmax
 #define IMX462_PCLK         148500000
 #define IMX462_TLINE_NS     29630
+
+/* 1280x720 at 60 fps: the Linux driver's 720p mode. FRSEL = 1, HMAX = 3300,
+ * 1H = 22.2 us, 750 lines. The night levels do not apply to it. */
+#define IMX462_720P_HMAX        3300
+#define IMX462_720P_VMAX        750
+#define IMX462_720P_TLINE_NS    22222
+#define IMX462_720P_MIPI_BPS    594000000
 
 /* Effective pixel area. The window must satisfy WINPH + WINWH <= 1944 and
  * WINPV + WINWV <= 1096, with WINPH and WINWH multiples of 4. Even offsets
@@ -93,14 +105,20 @@ static char     s_name[32] = IMX462_SENSOR_NAME;
 
 /* Integration time = VMAX - (SHS1 + 1) lines, SHS1 in [1, VMAX - 2]. */
 #define IMX462_EXP_MIN      1
-#define IMX462_EXP_MAX      (s_vmax - 2)
-#define IMX462_EXP_DEF      (s_vmax / 2)
+#define IMX462_EXP_MAX(f)   (imx462_vmax(f) - 2)
+#define IMX462_EXP_DEF(f)   (imx462_vmax(f) / 2)
 
 /* Black level added to the sensor output. Linux uses 60 because its ISP
  * subtracts it again; the P4 pipeline does not, so 0 is used here. */
 #define IMX462_BLKLEVEL     0
 
 #define IMX462_MIPI_BPS     445500000
+
+#if CONFIG_CAMERA_IMX462_INCK_37M125
+#define IMX462_INCK         37125000
+#else
+#define IMX462_INCK         74250000
+#endif
 
 typedef struct {
     uint16_t reg;
@@ -122,8 +140,17 @@ static const imx462_reginfo_t imx462_common_raw10[] = {
     { 0x3012, 0x64 },
     { 0x3013, 0x00 },
 
-    /* IMX462 analogue init */
-    { 0x300f, 0x00 }, { 0x3010, 0x21 }, { 0x3011, 0x02 }, { 0x3016, 0x09 },
+    /* Analogue init */
+#if CONFIG_CAMERA_IMX462_SENSOR_IMX327
+    { 0x3011, 0x02 }, { 0x309e, 0x4a }, { 0x309f, 0x4a }, { 0x313b, 0x61 },
+#else
+    { 0x300f, 0x00 }, { 0x3010, 0x21 },
+#if CONFIG_CAMERA_IMX462_SENSOR_IMX290
+    { 0x3011, 0x00 },
+#else
+    { 0x3011, 0x02 },
+#endif
+    { 0x3016, 0x09 },
     { 0x3070, 0x02 }, { 0x3071, 0x11 }, { 0x309b, 0x10 }, { 0x309c, 0x22 },
     { 0x30a2, 0x02 }, { 0x30a6, 0x20 }, { 0x30a8, 0x20 }, { 0x30aa, 0x20 },
     { 0x30ac, 0x20 }, { 0x30b0, 0x43 }, { 0x3119, 0x9e }, { 0x311c, 0x1e },
@@ -134,6 +161,7 @@ static const imx462_reginfo_t imx462_common_raw10[] = {
     { 0x3358, 0x06 }, { 0x3359, 0xe1 }, { 0x335a, 0x11 }, { 0x3360, 0x1e },
     { 0x3361, 0x61 }, { 0x3362, 0x10 }, { 0x33b0, 0x50 }, { 0x33b2, 0x1a },
     { 0x33b3, 0x04 },
+#endif
 
     /* Timing. VMAX, SHS1 and FDG_SEL are written after this table. */
     { REG_WINMODE, WINMODE_CROP },
@@ -143,10 +171,17 @@ static const imx462_reginfo_t imx462_common_raw10[] = {
     { REG_WINWV_OB, 12 },
     { REG_OPB_SIZE_V, 10 },               /* WINWV_OB - 2 */
 
+#if CONFIG_CAMERA_IMX462_INCK_37M125
+    /* INCK 37.125 MHz */
+    { 0x305c, 0x18 }, { 0x305d, 0x03 }, { 0x305e, 0x20 }, { 0x305f, 0x01 },
+    { 0x315e, 0x1a }, { 0x3164, 0x1a }, { 0x3480, 0x49 },
+    R16(0x3444, 0x2520),                  /* EXTCK_FREQ */
+#else
     /* INCK 74.25 MHz */
     { 0x305c, 0x0c }, { 0x305d, 0x03 }, { 0x305e, 0x10 }, { 0x305f, 0x01 },
     { 0x315e, 0x1b }, { 0x3164, 0x1b }, { 0x3480, 0x92 },
     R16(0x3444, 0x4a40),                  /* EXTCK_FREQ */
+#endif
 
     /* 2 lanes, 445.5 Mbps/lane */
     { 0x3405, 0x10 },                     /* REPETITION */
@@ -176,6 +211,38 @@ static const imx462_reginfo_t imx462_common_raw10[] = {
     { IMX462_REG_END, 0x00 },
 };
 
+/* Written after the common table for 1280x720 at 60 fps. */
+static const imx462_reginfo_t imx462_720p60[] = {
+    { REG_WINMODE, WINMODE_720P },
+    R16(REG_HMAX_L, IMX462_720P_HMAX),
+
+    /* The 720p window is fixed and centred by the sensor. */
+    { REG_WINWV_OB, 6 },
+    { REG_OPB_SIZE_V, 4 },                /* WINWV_OB - 2 */
+    R16(REG_WINPV_L, 0), R16(REG_WINPH_L, 0),
+    R16(REG_WINWV_L, 1097), R16(REG_WINWH_L, 1948),
+    R16(REG_Y_OUT_SIZE_L, 720), R16(REG_X_OUT_SIZE_L, 1280),
+
+#if CONFIG_CAMERA_IMX462_INCK_37M125
+    { 0x305c, 0x20 }, { 0x305d, 0x00 },
+#else
+    { 0x305c, 0x10 }, { 0x305d, 0x00 },
+#endif
+
+    /* 2 lanes, 594 Mbps/lane */
+    { 0x3405, 0x00 },                     /* REPETITION */
+    R16(0x3446, 0x067),                   /* TCLKPOST */
+    R16(0x3448, 0x057),                   /* THSZERO */
+    R16(0x344a, 0x02f),                   /* THSPREPARE */
+    R16(0x344c, 0x027),                   /* TCLKTRAIL */
+    R16(0x344e, 0x02f),                   /* THSTRAIL */
+    R16(0x3450, 0x0bf),                   /* TCLKZERO */
+    R16(0x3452, 0x02f),                   /* TCLKPREPARE */
+    R16(0x3454, 0x027),                   /* TLPX */
+
+    { IMX462_REG_END, 0x00 },
+};
+
 static esp_cam_sensor_isp_info_t imx462_isp_info[] = {
     {
         .isp_v1_info = {
@@ -189,23 +256,35 @@ static esp_cam_sensor_isp_info_t imx462_isp_info[] = {
             .bayer_type = CONFIG_CAMERA_IMX462_BAYER_PATTERN,
         },
     },
+    {
+        .isp_v1_info = {
+            .version    = SENSOR_ISP_INFO_VERSION_DEFAULT,
+            .pclk       = IMX462_PCLK,
+            .vts        = IMX462_720P_VMAX,
+            .hts        = IMX462_720P_HMAX,
+            .tline_ns   = IMX462_720P_TLINE_NS,
+            .gain_def   = 0,
+            .exp_def    = IMX462_720P_VMAX / 2,
+            .bayer_type = CONFIG_CAMERA_IMX462_BAYER_PATTERN,
+        },
+    },
 };
 
 /* 1920 x 10 bits over 2 lanes at 445.5 Mbps is 21.5 us of the 29.6 us line,
- * so both formats fit the same link settings. */
-#define IMX462_FORMAT(w, h) {                                               \
-        .name      = "MIPI_2lane_74M25input_RAW10_" #w "x" #h,              \
+ * so the first two formats fit the same link settings. */
+#define IMX462_FORMAT(w, h, rate, bps, info) {                              \
+        .name      = "MIPI_2lane_RAW10_" #w "x" #h,                         \
         .format    = ESP_CAM_SENSOR_PIXFORMAT_RAW10,                        \
         .port      = ESP_CAM_SENSOR_MIPI_CSI,                               \
-        .xclk      = 74250000,                                              \
+        .xclk      = IMX462_INCK,                                           \
         .width     = (w),                                                   \
         .height    = (h),                                                   \
         .regs      = imx462_common_raw10,                                   \
         .regs_size = sizeof(imx462_common_raw10) / sizeof(imx462_common_raw10[0]), \
-        .fps       = 15,                                                    \
-        .isp_info  = &imx462_isp_info[0],                                   \
+        .fps       = (rate),                                                \
+        .isp_info  = (info),                                                \
         .mipi_info = {                                                      \
-            .mipi_clk     = IMX462_MIPI_BPS,                                \
+            .mipi_clk     = (bps),                                          \
             .lane_num     = 2,                                              \
             .line_sync_en = false,                                          \
         },                                                                  \
@@ -213,9 +292,27 @@ static esp_cam_sensor_isp_info_t imx462_isp_info[] = {
     }
 
 static esp_cam_sensor_format_t imx462_formats[] = {
-    IMX462_FORMAT(1280, 960),
-    IMX462_FORMAT(1920, 1080),
+    IMX462_FORMAT(1280, 960, 15, IMX462_MIPI_BPS, &imx462_isp_info[0]),
+    IMX462_FORMAT(1920, 1080, 15, IMX462_MIPI_BPS, &imx462_isp_info[0]),
+    IMX462_FORMAT(1280, 720, 60, IMX462_720P_MIPI_BPS, &imx462_isp_info[1]),
 };
+#define IMX462_FMT_720P60   2
+
+static bool imx462_is_720p60(const esp_cam_sensor_format_t *f)
+{
+    return f->height == 720;
+}
+
+/* Frame length in lines, and line time, of a format. */
+static uint32_t imx462_vmax(const esp_cam_sensor_format_t *f)
+{
+    return imx462_is_720p60(f) ? IMX462_720P_VMAX : s_vmax;
+}
+
+static uint32_t imx462_tline_ns(const esp_cam_sensor_format_t *f)
+{
+    return imx462_is_720p60(f) ? IMX462_720P_TLINE_NS : IMX462_TLINE_NS;
+}
 
 /* The format used when esp_video asks for the default (NULL). */
 static int s_fmt_index;
@@ -233,8 +330,8 @@ typedef struct {
 } imx462_para_t;
 
 #define EXPOSURE_V4L2_UNIT_US   100
-#define EXP_LINES_TO_V4L2(v)    ((int32_t)(((double)(v)) * IMX462_TLINE_NS / 1000.0 / EXPOSURE_V4L2_UNIT_US + 0.5))
-#define EXP_V4L2_TO_LINES(v)    ((uint32_t)(((double)(v)) * EXPOSURE_V4L2_UNIT_US * 1000.0 / IMX462_TLINE_NS + 0.5))
+#define EXP_LINES_TO_V4L2(f, v) ((int32_t)(((double)(v)) * imx462_tline_ns(f) / 1000.0 / EXPOSURE_V4L2_UNIT_US + 0.5))
+#define EXP_V4L2_TO_LINES(f, v) ((uint32_t)(((double)(v)) * EXPOSURE_V4L2_UNIT_US * 1000.0 / imx462_tline_ns(f) + 0.5))
 
 static esp_err_t imx462_read(esp_sccb_io_handle_t h, uint16_t reg, uint8_t *val)
 {
@@ -246,14 +343,15 @@ static esp_err_t imx462_write(esp_sccb_io_handle_t h, uint16_t reg, uint8_t val)
     return esp_sccb_transmit_reg_a16v8(h, reg, val);
 }
 
-/* FRSEL = 2 (the 30 fps line time) plus FDG_SEL for HCG: higher conversion
- * gain and lower read noise, at the cost of highlight headroom. */
-static uint8_t imx462_frsel(void)
+/* FRSEL = 2 (the 30 fps line time) or 1 (60 fps), plus FDG_SEL for HCG: higher
+ * conversion gain and lower read noise, at the cost of highlight headroom. */
+static uint8_t imx462_frsel(const esp_cam_sensor_format_t *f)
 {
+    const uint8_t frsel = imx462_is_720p60(f) ? 0x01 : 0x02;
 #if CONFIG_CAMERA_IMX462_HCG
-    return 0x12;
+    return frsel | 0x10;
 #else
-    return 0x02;
+    return frsel;
 #endif
 }
 
@@ -278,7 +376,7 @@ void imx462_set_night_level(int level)
     s_vmax = s_level_vmax[level];
     imx462_isp_info[0].isp_v1_info.vts = s_vmax;
     imx462_isp_info[0].isp_v1_info.exp_def = s_vmax / 2;
-    for (size_t i = 0; i < sizeof(imx462_formats) / sizeof(imx462_formats[0]); i++) {
+    for (size_t i = 0; i < IMX462_FMT_720P60; i++) {
         imx462_formats[i].fps = s_level_fps[level];
     }
 }
@@ -291,6 +389,11 @@ void imx462_set_night_mode(bool on)
 void imx462_set_full_res(bool on)
 {
     s_fmt_index = on ? 1 : 0;
+}
+
+void imx462_set_720p60(bool on)
+{
+    s_fmt_index = on ? IMX462_FMT_720P60 : 0;
 }
 
 /* Window registers for a format, centred in the effective area. */
@@ -329,8 +432,8 @@ static esp_err_t imx462_write_array(esp_sccb_io_handle_t h, const imx462_reginfo
 static esp_err_t imx462_write_exposure(esp_cam_sensor_device_t *dev, uint32_t lines)
 {
     imx462_para_t *p = dev->priv;
-    lines = MIN(MAX(lines, IMX462_EXP_MIN), IMX462_EXP_MAX);
-    const uint32_t shs1 = IMX462_VMAX - lines - 1;
+    lines = MIN(MAX(lines, IMX462_EXP_MIN), IMX462_EXP_MAX(dev->cur_format));
+    const uint32_t shs1 = imx462_vmax(dev->cur_format) - lines - 1;
     esp_err_t ret = imx462_write(dev->sccb_handle, REG_SHS1_L, shs1 & 0xff);
     ret |= imx462_write(dev->sccb_handle, REG_SHS1_L + 1, (shs1 >> 8) & 0xff);
     ret |= imx462_write(dev->sccb_handle, REG_SHS1_L + 2, (shs1 >> 16) & 0x03);
@@ -354,7 +457,8 @@ static esp_err_t imx462_write_gain(esp_cam_sensor_device_t *dev, uint32_t index)
 static esp_err_t imx462_write_flip(esp_cam_sensor_device_t *dev)
 {
     imx462_para_t *p = dev->priv;
-    return imx462_write(dev->sccb_handle, REG_WINMODE, WINMODE_CROP | p->flip);
+    return imx462_write(dev->sccb_handle, REG_WINMODE,
+                        (imx462_is_720p60(dev->cur_format) ? WINMODE_720P : WINMODE_CROP) | p->flip);
 }
 
 static esp_err_t imx462_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_sensor_param_desc_t *q)
@@ -363,16 +467,16 @@ static esp_err_t imx462_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_se
     case ESP_CAM_SENSOR_EXPOSURE_VAL:
         q->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
         q->number.minimum = IMX462_EXP_MIN;
-        q->number.maximum = IMX462_EXP_MAX;
+        q->number.maximum = IMX462_EXP_MAX(dev->cur_format);
         q->number.step = 1;
-        q->default_value = IMX462_EXP_DEF;
+        q->default_value = IMX462_EXP_DEF(dev->cur_format);
         return ESP_OK;
     case ESP_CAM_SENSOR_EXPOSURE_US:
         q->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
-        q->number.minimum = MAX(EXP_LINES_TO_V4L2(IMX462_EXP_MIN), 1);
-        q->number.maximum = EXP_LINES_TO_V4L2(IMX462_EXP_MAX);
+        q->number.minimum = MAX(EXP_LINES_TO_V4L2(dev->cur_format, IMX462_EXP_MIN), 1);
+        q->number.maximum = EXP_LINES_TO_V4L2(dev->cur_format, IMX462_EXP_MAX(dev->cur_format));
         q->number.step = 1;
-        q->default_value = EXP_LINES_TO_V4L2(IMX462_EXP_DEF);
+        q->default_value = EXP_LINES_TO_V4L2(dev->cur_format, IMX462_EXP_DEF(dev->cur_format));
         return ESP_OK;
     case ESP_CAM_SENSOR_GAIN:
         q->type = ESP_CAM_SENSOR_PARAM_TYPE_ENUMERATION;
@@ -405,7 +509,7 @@ static esp_err_t imx462_get_para_value(esp_cam_sensor_device_t *dev, uint32_t id
         *(uint32_t *)arg = p->exposure;
         return ESP_OK;
     case ESP_CAM_SENSOR_EXPOSURE_US:
-        *(uint32_t *)arg = EXP_LINES_TO_V4L2(p->exposure);
+        *(uint32_t *)arg = EXP_LINES_TO_V4L2(dev->cur_format, p->exposure);
         return ESP_OK;
     case ESP_CAM_SENSOR_GAIN:
         *(uint32_t *)arg = p->gain_index;
@@ -430,7 +534,7 @@ static esp_err_t imx462_set_para_value(esp_cam_sensor_device_t *dev, uint32_t id
         /* REGHOLD so the three SHS1 bytes apply on the same frame. */
         const uint32_t v = *(const uint32_t *)arg;
         esp_err_t ret = imx462_write(dev->sccb_handle, REG_REGHOLD, 0x01);
-        ret |= imx462_write_exposure(dev, id == ESP_CAM_SENSOR_EXPOSURE_VAL ? v : EXP_V4L2_TO_LINES(v));
+        ret |= imx462_write_exposure(dev, id == ESP_CAM_SENSOR_EXPOSURE_VAL ? v : EXP_V4L2_TO_LINES(dev->cur_format, v));
         ret |= imx462_write(dev->sccb_handle, REG_REGHOLD, 0x00);
         return ret;
     }
@@ -442,7 +546,7 @@ static esp_err_t imx462_set_para_value(esp_cam_sensor_device_t *dev, uint32_t id
         if (g->exposure_val != 0) {
             lines = g->exposure_val;
         } else if (g->exposure_us != 0) {
-            lines = EXP_V4L2_TO_LINES(g->exposure_us);
+            lines = EXP_V4L2_TO_LINES(dev->cur_format, g->exposure_us);
         } else {
             return ESP_ERR_INVALID_ARG;
         }
@@ -491,20 +595,25 @@ static esp_err_t imx462_set_format(esp_cam_sensor_device_t *dev, const esp_cam_s
     }
 
     esp_err_t ret = imx462_write_array(dev->sccb_handle, (const imx462_reginfo_t *)format->regs);
-    ret |= imx462_write_window(dev->sccb_handle, format->width, format->height);
-    ret |= imx462_write(dev->sccb_handle, REG_FRSEL, imx462_frsel());
-    ret |= imx462_write(dev->sccb_handle, REG_VMAX_L, s_vmax & 0xff);
-    ret |= imx462_write(dev->sccb_handle, REG_VMAX_L + 1, (s_vmax >> 8) & 0xff);
-    ret |= imx462_write(dev->sccb_handle, REG_VMAX_L + 2, (s_vmax >> 16) & 0x03);
+    if (imx462_is_720p60(format)) {
+        ret |= imx462_write_array(dev->sccb_handle, imx462_720p60);
+    } else {
+        ret |= imx462_write_window(dev->sccb_handle, format->width, format->height);
+    }
+    const uint32_t vmax = imx462_vmax(format);
+    ret |= imx462_write(dev->sccb_handle, REG_FRSEL, imx462_frsel(format));
+    ret |= imx462_write(dev->sccb_handle, REG_VMAX_L, vmax & 0xff);
+    ret |= imx462_write(dev->sccb_handle, REG_VMAX_L + 1, (vmax >> 8) & 0xff);
+    ret |= imx462_write(dev->sccb_handle, REG_VMAX_L + 2, (vmax >> 16) & 0x03);
+    dev->cur_format = format;       /* the exposure limits depend on it */
     if (ret == ESP_OK) {
-        ret = imx462_write_exposure(dev, IMX462_EXP_DEF);
+        ret = imx462_write_exposure(dev, IMX462_EXP_DEF(format));
     }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "set format regs failed");
         return ESP_CAM_SENSOR_ERR_FAILED_SET_FORMAT;
     }
-    dev->cur_format = format;
-    p->exposure = IMX462_EXP_DEF;
+    p->exposure = IMX462_EXP_DEF(format);
     p->gain_index = 0;
     if (p->flip) {
         imx462_write_flip(dev);
@@ -667,10 +776,10 @@ esp_cam_sensor_device_t *imx462_detect(esp_cam_sensor_config_t *config)
     ESP_LOGI(TAG, "%ux%u %s: %u fps, exposure up to %.0f ms, gain 0..%.1f dB, %s",
              (unsigned)imx462_formats[s_fmt_index].width,
              (unsigned)imx462_formats[s_fmt_index].height,
-             s_night ? "night" : "day", (unsigned)imx462_formats[s_fmt_index].fps,
-             (double)(s_vmax - 2) * IMX462_TLINE_NS / 1e6,
+             s_night && !imx462_is_720p60(dev->cur_format) ? "night" : "day", (unsigned)imx462_formats[s_fmt_index].fps,
+             (double)IMX462_EXP_MAX(dev->cur_format) * imx462_tline_ns(dev->cur_format) / 1e6,
              0.3 * (double)(s_gain_count - 1),
-             imx462_frsel() & 0x10 ? "HCG" : "LCG");
+             imx462_frsel(dev->cur_format) & 0x10 ? "HCG" : "LCG");
     return dev;
 }
 
